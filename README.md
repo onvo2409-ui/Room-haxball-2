@@ -151,7 +151,7 @@ GEO[k] = deriveDims(DIMS[MODE_INFO[k].dim], 2);
 }
 
 const BALL_RADIUS = 5.8;     // chỉ số DUY NHẤT khác mặc định HaxBall (mặc định là 10)
-const WALL_BCOEF = 1;  // tường: 0.5 × 1.24 = nảy 0.62
+const WALL_BCOEF = 0.9;  // tường: 0.5 × 1.24 = nảy 0.62
 const POST_BCOEF = 1.24;  // cột gôn: cũng 0.62 cho đồng bộ (hoặc để 1.25 như trước, chênh không đáng kể)
 const DEFAULT_PLAYER = { radius: 15, invMass: 0.5, damping: 0.96, acceleration: 0.11,
                          kickingAcceleration: 0.07, kickingDamping: 0.96,
@@ -195,7 +195,7 @@ function applyDefaults(parsed, isPractice) {
   return src;
 }
 /* ═══ PHÁO HOA: các đĩa "hạt" khai báo sẵn trong map ═══ */
-const FW_N = 130;   // 0-109: kiếm / pháo hoa | 60-79: EZ | 110-129: tia lửa khi kiếm cắm
+const FW_N = 80;   // trước là 130
 const FW_BASE = {};
 function addFwDiscs(parsed, k) {
   parsed.discs = parsed.discs || [];
@@ -595,8 +595,8 @@ function dropLeastContributor(t, why) {
     const cands = tm(t).filter(id => id !== cap && valid(id));
     if (!cands.length) return false;
 const score = id => {
-    const a = (rec(id) || {}).auth, m = S.match && S.match.pl && S.match.pl[a];
-    return m ? matchPoints(m) : (S.lastContrib[a] || 0);
+  const a = (rec(id) || {}).auth;
+  return S.match ? matchPoints(S.match.pl[a]) : (S.lastContrib[a] || 0);
 };
     cands.sort((a, b) => score(a) - score(b) || order.indexOf(b) - order.indexOf(a) || rec(b).joinedAt - rec(a).joinedAt);
     const v = cands[0];
@@ -644,11 +644,8 @@ function confirmPending() {
     if (pl.team !== pd.team) return false;
     if (pk.confirmTimer) { clearTimeout(pk.confirmTimer); pk.confirmTimer = null; }
     pk.pending = null;
-   if (pd.kind === "pick" || pd.kind === "auto") {
+    if (pd.kind === "pick" || pd.kind === "auto") {
         S.lineup.order[pd.team].push(pd.id);
-        const cap = rec(pd.cap), picked = rec(pd.id);
-        if (pd.kind === "pick")
-            say(`✔️ 👑${cap ? cap.name : "Đội trưởng"} (${tname(pd.team)}) đã chọn ${picked ? picked.name : "người chơi"}`, C.info, "bold");
     } else {
         S.lineup.cap[pd.team] = pd.id;
         say(`👑 ${rec(pd.id).name} lên làm đội trưởng đội ${tname(pd.team)}.`, C.warn, "bold");
@@ -1086,7 +1083,7 @@ function handleMatchEnd() {
         const aborted = !S.result;                       // trận bị dừng giữa chừng (người thoát / admin / restart)
         S.lastContrib = {};                              // chụp điểm đóng góp TRƯỚC khi commitMatch xóa S.match
 for (const [auth, x] of Object.entries((S.match && S.match.pl) || {})) S.lastContrib[auth] = matchPoints(x);
-        commitMatch();
+ try { commitMatch(); } catch (e) { logErr("commitMatch", e); }
         if (Object.keys(S.bets.winner).length) refundBets();
         const res = S.result; S.result = null;
         repRegen(res);
@@ -1431,39 +1428,67 @@ function bump(p, key, n = 1) {
   x[key] = (x[key] || 0) + n;
 }
 
+const ANTI_FARM = {
+  PASS_MAX_MS: 3000,      // hai cú chạm cách nhau quá lâu thì không tính chuyền / cản phá
+  PASS_MIN_DIST: 40,      // bóng phải đi ít nhất bấy nhiêu px
+  PASS_MIN_FWD: 20,       // và tiến về khung thành đối phương ít nhất bấy nhiêu px
+  PASS_COOLDOWN_MS: 2500, // mỗi người chỉ nhận điểm chuyền 1 lần / khoảng này
+  PASS_CAP: 12,           // tối đa điểm chuyền mỗi trận
+  SOT_MIN_SPEED: 2.5,     // sút phải đủ mạnh mới tính
+  SOT_COOLDOWN_MS: 3000,
+  SOT_CAP: 12,
+  TACKLE_DIST: 30,        // bóng chưa rời chân người sút quá ngần này = tranh bóng, không phải cứu thua
+};
+
 S.kicks = [];
 function trackKick(pl) {
   if (!S.match || S.mode === "practice" || S.pen || !pl.team) return;
   const gd = GOAL_DIM[mapKeyOf(S.mode)], b = room.getDiscProperties(0);
   if (!gd || !b) return;
   const me = rec(pl.id); if (!me) return;
-  const goalX = pl.team === 1 ? gd.x : -gd.x;
-  const shot = goalX * b.xspeed > 0 &&
+  const AF = ANTI_FARM, t = Now();
+  const goalX = pl.team === 1 ? gd.x : -gd.x, sign = goalX > 0 ? 1 : -1;
+
+  // Sút trúng khung (dự đoán đường bóng)
+  const shot = Math.hypot(b.xspeed, b.yspeed) >= AF.SOT_MIN_SPEED &&
+    goalX * b.xspeed > 0 &&
     Math.abs(b.x + b.xspeed * 97.5) > gd.x &&
     Math.abs(b.y + b.yspeed * (goalX - b.x) / b.xspeed) < gd.y;
+
+  // Chỉ cộng điểm sot khi hết cooldown và chưa vượt trần (cú sút đầu tiên cũng được tính)
+  let sotGiven = false;
+  const mine = S.match.pl[me.auth];
+  if (shot && t - (me.lastShotAt || 0) >= AF.SOT_COOLDOWN_MS && ((mine && mine.sot) || 0) < AF.SOT_CAP) {
+    bump(me, "sot"); me.lastShotAt = t; sotGiven = true;
+  }
+
   const prev = S.kicks[0];
-  S.kicks.unshift({ id: pl.id, team: pl.team, x: b.x, y: b.y, shot });
+  S.kicks.unshift({ id: pl.id, team: pl.team, x: b.x, y: b.y, t, shot, sotGiven });
   if (S.kicks.length > 3) S.kicks.pop();
-  if (!prev) return;
+  if (!prev || t - prev.t > AF.PASS_MAX_MS) return;
+
   const dist = Math.hypot(b.x - prev.x, b.y - prev.y), pp = rec(prev.id);
   if (prev.id !== pl.id) bump(me, "touch");
-  if (shot) bump(me, "sot");
+
   if (prev.team !== pl.team) {
-    if (prev.shot) { bump(me, "ss"); if (dist < 30) { bump(pp, "sot", -1); prev.shot = false; } }
-  } else if (prev.id !== pl.id && dist > 12) bump(pp, "pass");
-}
-
-function motmOf(m, res) {
-  const teamOf = {};
-  for (const p of list()) if (p.team) teamOf[rec(p.id).auth] = p.team;
-  let best = null;
-  for (const [auth, x] of Object.entries(m.pl)) {
-    const v = matchPoints(x) + (res && teamOf[auth] === res.winner ? 1 : 0);
-    if (v > 0 && (!best || v > best[1])) best = [auth, v];
+    if (prev.shot) {
+      if (dist < AF.TACKLE_DIST) {
+        if (prev.sotGiven && pp) bump(pp, "sot", -1);      // chỉ là tranh bóng sát chân → thu lại điểm sút
+      } else {
+        bump(me, "ss");                                    // cản phá thật
+        if (inOwnBox(pl.team, b)) bump(me, "sv");          // cứu thua thật: cản phá trong vùng cấm nhà
+      }
+      prev.shot = false; prev.sotGiven = false;
+    }
+  } else if (prev.id !== pl.id && pp) {
+    const fwd = (b.x - prev.x) * sign;                     // tiến về phía khung đối phương
+    const pm = S.match.pl[pp.auth];
+    if (dist >= AF.PASS_MIN_DIST && fwd >= AF.PASS_MIN_FWD &&
+        t - (pp.lastPassAt || 0) >= AF.PASS_COOLDOWN_MS && ((pm && pm.pass) || 0) < AF.PASS_CAP) {
+      bump(pp, "pass"); pp.lastPassAt = t;
+    }
   }
-  return best;
 }
-
 /* ═══════ NGƯỜI VÀO THAY ═══════ */
 const SUB_RULE = { ENABLED: true, MIN_POINTS: 3 };
 function isLowSub(m, auth) {
@@ -1820,15 +1845,28 @@ function announceMatchRecap(m, res) {
     const scorers = Object.values(m.pl).filter(x => x.g > 0).sort((a, b) => b.g - a.g);
     const assisters = Object.values(m.pl).filter(x => x.a > 0).sort((a, b) => b.a - a.a);
     const owns = Object.values(m.pl).filter(x => x.og > 0);
-    const gks = Object.values(m.pl).filter(x => (x.sv || 0) >= 3).sort((a, b) => b.sv - a.sv);
+
+    const GK_MIN_SAVES = 1;
+    // Ưu tiên người cứu thua trong vòng cấm (sv); nếu không có ai thì lấy người cản phá nhiều nhất (ss)
+    let gkKey = "sv";
+    let gks = Object.values(m.pl)
+        .filter(x => (x.sv || 0) >= GK_MIN_SAVES)
+        .sort((a, b) => b.sv - a.sv || matchPoints(b) - matchPoints(a));
+    if (!gks.length) {
+        gkKey = "ss";
+        gks = Object.values(m.pl)
+            .filter(x => (x.ss || 0) >= 1)
+            .sort((a, b) => b.ss - a.ss || matchPoints(b) - matchPoints(a));
+    }
+
     const p1 = [];
     if (scorers.length) p1.push("⚽ " + scorers.map(x => `${x.name} x${x.g}`).join(", "));
     if (assisters.length) p1.push("🎯 " + assisters.map(x => `${x.name} x${x.a}`).join(", "));
     if (owns.length) p1.push("🤦 " + owns.map(x => `${x.name} x${x.og}`).join(", "));
     if (p1.length) wrap(p1.join("  |  ")).forEach(l => say(l, C.info));
+
     const p2 = [];
-    if (scorers.length) p2.push(`🌟 MOTM: ${scorers[0].name} (${scorers[0].g} bàn)`);
-    if (gks.length) p2.push(`🧤 GK: ${gks[0].name} (${gks[0].sv})`);
+    if (gks.length) p2.push(`🧤 GK của trận: ${gks[0].name} (${gks[0][gkKey]} ${gkKey === "sv" ? "pha cứu thua" : "pha cản phá"})`);
     if (p2.length) say(p2.join("  |  "), C.super, "bold");
 }
 // ═══════════════════ HỆ THỐNG RANK ELO ═══════════════════
@@ -1939,7 +1977,20 @@ const ELO_BONUS = {
   STREAK_CAP: 5,    // thưởng chuỗi tối đa
   ANNOUNCE_AT: 3,   // từ chuỗi này trở đi mới thông báo cả phòng
 };
-
+// MOTM: người có điểm đóng góp cao nhất (đội thắng +1 điểm). Trả về [auth, điểm] hoặc null
+function motmOf(m, res) {
+  const winners = new Set(
+    list().filter(p => p.team === res.winner && rec(p.id)).map(p => rec(p.id).auth)
+  );
+  let best = null, bestScore = 0;
+  for (const [auth, x] of Object.entries(m.pl)) {
+    let s = matchPoints(x);
+    if (s <= 0) continue;
+    if (winners.has(auth)) s += 1;
+    if (s > bestScore) { bestScore = s; best = auth; }
+  }
+  return best ? [best, bestScore] : null;
+}
 function commitMatch() {
 const m = S.match, res = S.result; S.match = null;
 if (!m) return;
@@ -3066,13 +3117,9 @@ function repPenalty(pl, p, why = "thoát giữa trận") {
     Store.touch();
     if (e.rep <= 0) {
         e.rep = REP_MAX;                                   // hết hạn ban thì có lại đủ uy tín
-        say(`🚫 ${p.name} ${why} và đã HẾT UY TÍN — bị ban ${REP_BAN_MIN} phút!`, C.err, "bold", 1);
         addBan(p, REP_BAN_MIN, `${why} (hết uy tín)`, "System");
-    } else {
-        say(`⚠️ ${p.name} ${why} — bị trừ 1 uy tín (còn ${e.rep}/${REP_MAX}).`, C.warn, "bold");
     }
 }
-
 // Hồi 1 uy tín cho mỗi người đã đá trọn một trận (không AFK, trận đủ dài, không phải practice)
 function repRegen(res) {
     if (!res || S.mode === "practice" || res.time < CONFIG.MIN_RATED_SECONDS) return;
@@ -3130,24 +3177,33 @@ say(`${rankTag}${titleTag}${p.name}: ${msg}`, color, e.boldChat || ex ? "bold" :
     return false;
 }, false);
 
-on("onPlayerActivity", pl => { const p = rec(pl.id); if (p) { p.lastActive = Now(); p.afkWarned = false; } });
+room.onPlayerActivity = pl => {
+  const p = S.players.get(pl.id);
+  if (p) { p.lastActive = Date.now(); p.afkWarned = false; }
+};
+S.tickIds = [];
+function refreshTickIds() {
+S.touches = []; S.kicks = []; S.kickoffWaiting = true; S.kickoffTeam = 1;
+  const ids = [];
+  for (const p of room.getPlayerList())
+    if (p.team !== 0 && S.players.has(p.id)) ids.push({ id: p.id, team: p.team });
+  S.tickIds = ids;
+}
+function registerTouch(pl) {
+  const t = Now(), last = S.touches[S.touches.length - 1];
+  if (last && last.id === pl.id) last.t = t;
+  else { S.touches.push({ id: pl.id, team: pl.team, t }); if (S.touches.length > 5) S.touches.shift(); }
+  const p = rec(pl.id); if (p) p.lastActive = t;
+  S.kickoffWaiting = false;
+}
 
 on("onPlayerBallKick", pl => {
-if (S.pen) return penKick(pl);
-trackKick(pl);                                                                       S.kickoffWaiting = false;
-S.touches.push({ id: pl.id, team: pl.team, t: Now() });
-if (S.touches.length > 5) S.touches.shift();
-const p = rec(pl.id); if (p) p.lastActive = Now();
-if (S.match && S.mode !== "practice" && pl.team) {
-  const r = rec(pl.id);
-  if (r && inOwnBox(pl.team, room.getDiscProperties(0))) {
-    const x = S.match.pl[r.auth] || (S.match.pl[r.auth] = { name: r.name, g: 0, a: 0, og: 0 });
-    x.sv = (x.sv || 0) + 1;
-  }
-}
+  if (S.pen) return penKick(pl);
+  trackKick(pl);
+  registerTouch(pl);
 });
-
 on("onPlayerTeamChange", (ch, by) => {
+refreshTickIds();
 const p = rec(ch.id); if (!p) return;
 if (ch.team !== 0) { p.afk = false; p.lastActive = Now(); }
 syncQueue();
@@ -3202,7 +3258,7 @@ if (guardGameStart()) return;
 S.otSaid = false;S.match = { t0: Now(), rated: S.mode !== "practice", pl: {}, warned30: false, bigGapAnnounced: false };
 S.match.starters = {};
 for (const pl of list()) if (pl.team !== 0) S.match.starters[rec(pl.id).auth] = true;
-S.touches = [];S.kicks = []; S.kickoffWaiting = true; S.kickoffTeam = 1;
+refreshTickIds();
 S.paused = false;
 S.bets = { winner: {}, scorer: {} }; S.betsLocked = false;
 const t = Now(); for (const p of S.players.values()) { p.lastActive = t; p.afkWarned = false; }
@@ -3216,10 +3272,10 @@ say(pickRandom(MATCH_SLOGANS), C.super, "bold");
 });
 
 on("onPositionsReset", () => {
-if (S.pen) return;                                                                         S.kickoffWaiting = true; S.touches = [];S.kicks = [];
+if (S.pen) return;
+S.kickoffWaiting = true; S.touches = []; S.kicks = [];
 reapplyBuffs();
 });
-
 const GOAL_HYPE = [
 "SIÊU PHẨM không thể cản phá! 🔥", "Thủ môn đứng hình nhìn bóng bay vào lưới! 😱",
 "Đẳng cấp mãi mãi là đẳng cấp! 👑", "Cả sân như muốn vỡ oà! 👏",
@@ -3328,10 +3384,10 @@ const EZ_PIXELS = (() => {
  
 // ── Thanh kiếm: [dx, dy, màu, bán kính], mũi kiếm ở (0,0), cán phía trên ──
 // Viền (tối) vẽ trước, ruột (sáng) vẽ đè lên → có nét viền
-const FX_SWORD_OFF = 0, FX_SWORD_N = 110;
-const FX_SPARK_OFF = 110, FX_SPARK_N = 20;     // tia lửa lúc kiếm cắm xuống
+const FX_SWORD_OFF = 0, FX_SWORD_N = 80;   // trước là 110
+const FX_SPARK_OFF = 0, FX_SPARK_N = 0;     // tia lửa lúc kiếm cắm xuống
 const SWORD_SCALE = 2.2;                       // độ lớn thanh kiếm
-const SWORD_STEP = 3;                          // khoảng cách chấm (đơn vị gốc) — nhỏ = liền nét hơn
+const SWORD_STEP = 4;   // trước là 3
 const SWORD_ANGLE_DEG = 55;                    // góc cắm: 90 = thẳng đứng
 const SWORD_FLY_DIST = 560;                    // quãng đường bay trước khi chạm sân
 const SWORD_FLY_SPEED = 11;                    // tốc độ bay (px / tick)
@@ -3642,7 +3698,7 @@ function goalFx(shooter, team, assist, goals, force, styleOv) {
   const col = FX_COL[team], ic = team === 1 ? "🔴" : "🔵";
   [`${ic} G O O O ${ic}`, `${ic} G O O O O O A A A ${ic}`].forEach((f, i) => fxLater(i * 350, () => say(f, col, "bold", 0)));
   fxLater(700, () => say(`⚽🔥 GOOOOOAAAL!!! ${shooter.name} 🔥⚽`, 0xFFD700, "bold", 2));
-  if (goals >= 3) fxLater(1200, () => say(`🎩🔥 HAT-TRICK ${shooter.name.toUpperCase()}! 🔥🎩`, 0xFF4500, "bold", 2));
+  if (goals === 3) fxLater(1200, () => say(`🎩🔥 HAT-TRICK ${shooter.name.toUpperCase()}! 🔥🎩`, 0xFF4500, "bold", 2));
   fxAvatar(shooter.id, "⚽", FX.AVATAR_MS);
   if (assist) fxAvatar(assist.id, "🎯", FX.AVATAR_MS);
   fxFlash(shooter.id, [0xFFD700, col], FX.FLASH_COUNT, FX.FLASH_MS);
@@ -3691,25 +3747,25 @@ S.kickoffWaiting = true; S.kickoffTeam = 3 - team;
 const sc = room.getScores(), time = sc ? Math.floor(sc.time) : 0;
 const mm = String(Math.floor(time / 60)).padStart(2, "0") + ":" + String(time % 60).padStart(2, "0");
 
-if (last && t - last.t < 12e3 && rec(last.id)) {
+if (last && t - last.t < 15e3 && rec(last.id)) {
 const shooter = rec(last.id), own = last.team !== team;
 const M = S.match, add = (p, k) => bump(p, k);
 if (own) {
 add(shooter, "og");
 const pv = S.touches[S.touches.length - 2];
-if (pv && pv.team === team && rec(pv.id) && last.t - pv.t < 6e3) add(rec(pv.id), "atog");
+if (pv && pv.team === team && rec(pv.id) && last.t - pv.t < 8e3) add(rec(pv.id), "atog");
 say(`🤦 ${mm} — ${shooter.name} phản lưới nhà ${pickRandom(OWN_GOAL_HYPE)}`, C.warn, "bold", 1);
 ownGoalFx(shooter);
 } else {
 let assist = null;
 for (let i = S.touches.length - 2; i >= 0; i--) {
 const a = S.touches[i];
-if (a.team === team && a.id !== last.id && last.t - a.t < 6e3 && rec(a.id)) { assist = rec(a.id); break; }
+if (a.team === team && a.id !== last.id && last.t - a.t < 8e3 && rec(a.id)) { assist = rec(a.id); break; }
 if (a.team !== team) break;
 }
 add(shooter, "g"); if (assist) add(assist, "a");
 const pv = S.touches[S.touches.length - 2];
-if (pv && pv.team !== team && pv.id !== last.id && rec(pv.id) && last.t - pv.t < 6e3) add(rec(pv.id), "err");
+if (pv && pv.team !== team && pv.id !== last.id && rec(pv.id) && last.t - pv.t < 8e3) add(rec(pv.id), "err");
 say(`⚽ ${mm} — ${shooter.name} ghi bàn! ${pickRandom(GOAL_HYPE)}${assist ? " (kiến tạo: " + assist.name + ")" : ""}`, C.goal, "bold", 1);
 
 // 🎙️ BLV BÌNH LUẬN BÀN THẮNG
